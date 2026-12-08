@@ -1871,7 +1871,11 @@ async def run_account_worker(account_data: dict, auth_uid: str, region_override:
     # Auto Join Clan / Guild if specified
     clan_id = clan_override or os.environ.get("AUTO_JOIN_CLAN_ID", "")
     if clan_id and account_data.get("token"):
-        asyncio.create_task(join_clan(account_data["token"], clan_id))
+        asyncio.create_task(join_clan(
+            account_data["token"], clan_id,
+            region=region,
+            server_url=account_data.get("server_url"),
+        ))
 
     # Initialize Team Group State
     if group_id not in _team_states:
@@ -2198,18 +2202,28 @@ async def create_four_accounts(region: str, clan_id: str, count: int = 4, passwo
 
     def _prog(s: str):
         bot_state.create_progress.append(s)
+        # Long retry session e list unbounded na baruk
+        if len(bot_state.create_progress) > 500:
+            del bot_state.create_progress[:-200]
         bot_state.create_meta["stage_text"] = str(s)
         low = str(s).lower()
         if any(k in low for k in ("generated", "active guest", "account ", "saving", "token")):
             bot_state.create_meta["step"] = max(2, bot_state.create_meta.get("step", 2))
         import re as _re
-        m = _re.search(r"(\d+)\s*/\s*(\d+)", str(s))
-        if m:
-            try:
-                bot_state.create_meta["done"] = min(count, int(m.group(1)))
-                bot_state.create_meta["step"] = 2
-            except Exception:
-                pass
+        low_msg = str(s).lower()
+        # Shudhu generator-er batch progress theke overall done hisheb kori.
+        # "[OK] Bot worker 1/4 active" type message jate counter/step na nosto kore.
+        if "[account" in low_msg or "generated " in low_msg:
+            m = _re.search(r"(\d+)\s*/\s*(\d+)", str(s))
+            if m:
+                try:
+                    # Multi-round generation: batch progress ke overall progress e
+                    # convert kori, jate counter pichone na jay.
+                    base = int(bot_state.create_meta.get("gen_base", 0) or 0)
+                    bot_state.create_meta["done"] = min(count, base + int(m.group(1)))
+                    bot_state.create_meta["step"] = 2
+                except Exception:
+                    pass
         bot_state.log(s, "info")
 
     try:
@@ -2218,22 +2232,66 @@ async def create_four_accounts(region: str, clan_id: str, count: int = 4, passwo
         bot_state.create_meta["stage_text"] = f"Generating accounts · 0 of {count}"
         loop = asyncio.get_running_loop()
 
-        # Generate accounts via AccountGenerator in executor (Active mode: Level 2, 48 EXP)
-        accounts = await loop.run_in_executor(
-            None,
-            lambda: AccountGenerator.generate_batch(
-                count=count,
-                region=region,
-                prefix="NAIM",
-                active_mode=True,
-                callback=_prog
-            )
-        )
+        # ── NO-CANCEL GUEST GENERATION ───────────────────────────────────
+        # Jotokkhon `count` ta bot ID (default 4) create na hoy, totokkhon
+        # guest generation retry cholbe. Fail korle cancel hobe na.
+        accounts = []
+        seen_uids = set()
+        round_no = 0
+        while len(accounts) < count:
+            round_no += 1
+            remaining = count - len(accounts)
+            bot_state.create_meta["gen_base"] = len(accounts)
+            bot_state.create_meta["gen_round"] = round_no
+            _prog(f"[GEN] Round {round_no} · creating {remaining} guest account(s)...")
+            try:
+                batch = await asyncio.wait_for(
+                    loop.run_in_executor(
+                        None,
+                        lambda r=remaining: AccountGenerator.generate_batch(
+                            count=r,
+                            region=region,
+                            prefix="NAIM",
+                            active_mode=True,
+                            callback=_prog
+                        )
+                    ),
+                    timeout=300.0,
+                )
+            except asyncio.TimeoutError:
+                _prog(f"[WARN] Generator timeout (round {round_no}) — retry cholbe, cancel hocche na")
+                batch = []
+            except Exception as gen_err:
+                _prog(f"[WARN] Generator error (round {round_no}): {gen_err} — retry cholbe")
+                batch = []
 
-        if not accounts:
-            _prog("[ERR] Account generation failed. Please try again.")
-            bot_state.create_meta["active"] = False
-            return []
+            for a in (batch or []):
+                uid_k = str(a.get("uid") or "")
+                if not uid_k or uid_k in seen_uids:
+                    continue
+                seen_uids.add(uid_k)
+                accounts.append(a)
+
+            bot_state.create_meta["done"] = len(accounts)
+            bot_state.create_meta["total"] = count
+            bot_state.create_meta["step"] = 2
+            bot_state.create_meta["gen_round"] = round_no
+            if len(accounts) < count:
+                bot_state.create_meta["stage_text"] = (
+                    f"Generating accounts · {len(accounts)} of {count} "
+                    f"(retry {round_no}, cancelling na)"
+                )
+                _prog(
+                    f"[RETRY] {len(accounts)}/{count} bot ID created — "
+                    f"cancel hocche na, abar guest generate korchi..."
+                )
+                await asyncio.sleep(2.0)
+            else:
+                bot_state.create_meta["stage_text"] = (
+                    f"Generating accounts · {len(accounts)} of {count} (done)"
+                )
+
+        accounts = accounts[:count]
 
         bot_state.create_meta["done"] = len(accounts)
         bot_state.create_meta["step"] = 3
